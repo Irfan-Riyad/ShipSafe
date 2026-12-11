@@ -70,7 +70,7 @@ docker version, kind version, kubectl version --client and helm version
 ## 2. Run it (about 12 minutes)
 
 ```bash
-git clone https://github.com/<you>/shipsafe.git && cd shipsafe
+git clone https://github.com/<you>/shipsafe.git and cd shipsafe
 make setup
 ```
 
