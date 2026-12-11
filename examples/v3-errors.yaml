@@ -1,0 +1,10 @@
+# A broken release: ~30% of requests fail. Should be "RolledBack" at the 10% step.
+apiVersion: shipsafe.dev/v1
+kind: SafeRelease
+metadata:
+  name: release-v3-errors
+spec:
+  version: v3
+  image: shortener:dev
+  env:
+    - {name: BAD_MODE, value: errors}

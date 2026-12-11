@@ -1,0 +1,102 @@
+{{- $app := .Values.app.name }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $app }}-config
+data:
+  REDIS_URL: redis://{{ $app }}-redis:6379/0
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $app }}
+  labels: {app: {{ $app }}, track: stable}
+spec:
+  replicas: {{ .Values.app.replicas }}
+  selector:
+    matchLabels: {app: {{ $app }}, track: stable}
+  template:
+    metadata:
+      labels:
+        app: {{ $app }}
+        track: stable
+        version: {{ .Values.app.version | quote }}
+    spec:
+      containers:
+        - name: app
+          image: "{{ .Values.app.image.repository }}:{{ .Values.app.image.tag }}"
+          imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+          ports:
+            - {name: http, containerPort: 8000}
+          envFrom:
+            - configMapRef: {name: {{ $app }}-config}
+          env:
+            - {name: APP_VERSION, value: {{ .Values.app.version | quote }}}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ $app }}-redis-auth, key: password}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          resources: {{- toYaml .Values.app.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+---
+{{- range $track := list "stable" "canary" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $app }}-{{ $track }}
+  labels: {app: {{ $app }}, track: {{ $track }}}
+spec:
+  selector: {app: {{ $app }}, track: {{ $track }}}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $app }}-redis
+  labels: {app: {{ $app }}-redis}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: {{ $app }}-redis}
+  template:
+    metadata:
+      labels: {app: {{ $app }}-redis}
+    spec:
+      containers:
+        - name: redis
+          image: {{ .Values.redis.image }}
+          # The password comes from a Secret, never from the chart's values in plain text.
+          args: ["--requirepass", "$(REDIS_PASSWORD)"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ $app }}-redis-auth, key: password}
+            - name: REDISCLI_AUTH          # lets the redis-cli readiness probe log in
+              valueFrom:
+                secretKeyRef: {name: {{ $app }}-redis-auth, key: password}
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            exec: {command: [redis-cli, ping]}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $app }}-redis
+spec:
+  selector: {app: {{ $app }}-redis}
+  ports:
+    - port: 6379

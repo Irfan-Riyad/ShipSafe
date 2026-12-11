@@ -1,0 +1,11 @@
+# A release that crashes on start. Should be "RolledBack": canary pods never become ready.
+apiVersion: shipsafe.dev/v1
+kind: SafeRelease
+metadata:
+  name: release-v5-crash
+spec:
+  version: v5
+  image: shortener:dev
+  readyTimeoutSeconds: 60
+  env:
+    - {name: BAD_MODE, value: crash}

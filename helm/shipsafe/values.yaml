@@ -1,0 +1,37 @@
+app:
+  name: shortener
+  replicas: 2
+  version: v1               # becomes the "version" label in metrics
+  image:
+    repository: shortener
+    tag: dev
+    pullPolicy: IfNotPresent
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+
+redis:
+  image: redis:7-alpine
+  password: ""              # empty = generate a random one and keep it in a Secret
+
+gateway:
+  enabled: true             # needs Envoy Gateway (or another Gateway API controller)
+  className: shipsafe-eg
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  createGatewayClass: true
+
+monitoring:
+  enabled: true             # needs kube-prometheus-stack
+  releaseLabel: kube-prometheus-stack
+  scrapeInterval: 10s
+
+operator:
+  enabled: true
+  image:
+    repository: shipsafe-operator
+    tag: dev
+    pullPolicy: IfNotPresent
+  prometheusUrl: http://kube-prometheus-stack-prometheus.monitoring.svc:9090
+
+releaseRbac:
+  group: shipsafe-releasers   # Kubernetes group allowed to create SafeReleases ("" = none)

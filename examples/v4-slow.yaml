@@ -1,0 +1,10 @@
+# A slow release: every request takes 0.6-1s. Should be "RolledBack" for latency.
+apiVersion: shipsafe.dev/v1
+kind: SafeRelease
+metadata:
+  name: release-v4-slow
+spec:
+  version: v4
+  image: shortener:dev
+  env:
+    - {name: BAD_MODE, value: slow}

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: shipsafe
+description: URL shortener with safe, metric-checked releases (SafeRelease operator)
+type: application
+version: 0.1.0
+appVersion: "v1"

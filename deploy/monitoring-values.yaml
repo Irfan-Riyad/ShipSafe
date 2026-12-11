@@ -1,0 +1,16 @@
+# Values for kube-prometheus-stack (Prometheus, Alertmanager, Grafana). Used by `make monitoring`.
+grafana:
+  admin:
+    # Created by `make monitoring` with a random password; read it with `make grafana-password`.
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  sidecar:
+    dashboards:
+      searchNamespace: ALL      # pick up the ShipSafe dashboard ConfigMap from any namespace
+  additionalDataSources:
+    - name: Loki
+      type: loki
+      uid: loki                 # the ShipSafe dashboard's log panel refers to this uid
+      url: http://loki.logging.svc:3100
+      access: proxy

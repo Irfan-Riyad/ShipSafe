@@ -1,0 +1,59 @@
+{{- if .Values.monitoring.enabled }}
+{{- $app := .Values.app.name }}
+# Tells Prometheus to scrape /metrics on every app pod (stable and canary).
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ $app }}
+  labels:
+    release: {{ .Values.monitoring.releaseLabel }}
+spec:
+  selector:
+    matchLabels: {app: {{ $app }}}
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.scrapeInterval }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $app }}-alerts
+  labels:
+    release: {{ .Values.monitoring.releaseLabel }}
+spec:
+  groups:
+    - name: shipsafe
+      rules:
+        - alert: ShipSafeHighErrorRate
+          expr: |
+            100 * (sum by (version) (rate(shipsafe_http_requests_total{status=~"5.."}[2m])) or (sum by (version) (rate(shipsafe_http_requests_total[2m])) * 0))
+              / sum by (version) (rate(shipsafe_http_requests_total[2m])) > 5
+          for: 1m
+          labels: {severity: warning}
+          annotations:
+            summary: "Version {{`{{ $labels.version }}`}} is returning more than 5% errors"
+        - alert: ShipSafeHighLatency
+          expr: |
+            1000 * histogram_quantile(0.95, sum by (le, version) (rate(shipsafe_http_request_duration_seconds_bucket[2m]))) > 500
+          for: 2m
+          labels: {severity: warning}
+          annotations:
+            summary: "Version {{`{{ $labels.version }}`}} p95 latency is above 500ms"
+        - alert: ShipSafePodCrashLooping
+          expr: |
+            increase(kube_pod_container_status_restarts_total{namespace="{{ .Release.Namespace }}", pod=~"{{ $app }}.*"}[10m]) > 3
+          labels: {severity: critical}
+          annotations:
+            summary: "Pod {{`{{ $labels.pod }}`}} is restarting repeatedly"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $app }}-dashboard
+  labels:
+    grafana_dashboard: "1"
+data:
+  shipsafe.json: |-
+{{ .Files.Get "dashboards/shipsafe.json" | indent 4 }}
+{{- end }}

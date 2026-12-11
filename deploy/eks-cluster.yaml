@@ -1,0 +1,17 @@
+# eksctl config for running ShipSafe on Amazon EKS. See docs/aws-eks.md.
+#   eksctl create cluster -f deploy/eks-cluster.yaml     (about 15-20 minutes)
+#   eksctl delete cluster -f deploy/eks-cluster.yaml     (do this when you are done: EKS bills by the hour)
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: shipsafe
+  region: us-east-1           # change to your region (must match AWS_REGION in the guide)
+accessConfig:
+  authenticationMode: API_AND_CONFIG_MAP   # lets CI sign in through an EKS access entry
+managedNodeGroups:
+  - name: default
+    instanceType: t3.large    # 2 vCPU / 8 GiB: room for Prometheus, Grafana and Loki
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: 3
+    volumeSize: 30

@@ -1,0 +1,12 @@
+# A healthy release: should go 10% -> 50% -> 100% and end as "Promoted".
+apiVersion: shipsafe.dev/v1
+kind: SafeRelease
+metadata:
+  name: release-v2
+spec:
+  version: v2
+  image: shortener:dev   # in real life each version is a new image tag
+  steps: [10, 50, 100]
+  pauseSeconds: 60
+  maxErrorRate: 2
+  maxLatencyMs: 300

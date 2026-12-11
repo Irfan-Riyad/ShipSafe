@@ -1,0 +1,215 @@
+name: CI/CD
+
+# test     -> lint and unit tests
+# e2e      -> a throwaway kind cluster with the full stack; the pipeline creates SafeReleases
+#             and checks that a good build is Promoted and a broken one is RolledBack
+# publish  -> (main only) push images to GHCR, and to Amazon ECR when AWS is configured
+# release  -> (main only, when an EKS cluster is configured) create a SafeRelease for the
+#             new image on EKS and fail the run if the operator rolls it back
+#
+# AWS is optional. To turn it on, set these repository variables (Settings -> Secrets and
+# variables -> Actions -> Variables): AWS_REGION, AWS_ROLE_ARN, and EKS_CLUSTER for the release
+# job. See docs/aws-eks.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  REGISTRY: ghcr.io
+  EG_VERSION: v1.8.1
+
+jobs:
+  test:
+    name: Unit tests and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r app/requirements-dev.txt -r operator/requirements.txt pytest ruff
+      - name: Lint Python
+        run: ruff check app operator scripts
+      - name: Lint shell scripts
+        run: shellcheck scripts/*.sh chaos/*.sh
+      - name: Test app
+        run: cd app && pytest -q
+      - name: Test operator logic
+        run: cd operator && pytest -q
+      - uses: azure/setup-helm@v4
+      - name: Lint Helm chart
+        run: helm lint helm/shipsafe
+
+  e2e:
+    name: Canary releases on a throwaway kind cluster
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Build images
+        run: |
+          docker build -t shortener:dev app
+          docker build -t shipsafe-operator:dev operator
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: shipsafe
+      - name: Load images into kind
+        run: kind load docker-image shortener:dev shipsafe-operator:dev --name shipsafe
+
+      - name: Install Envoy Gateway
+        run: |
+          helm install eg oci://docker.io/envoyproxy/gateway-helm --version "$EG_VERSION" \
+            -n envoy-gateway-system --create-namespace --wait --timeout 5m
+      - name: Install Prometheus (no Grafana or Alertmanager in CI)
+        run: |
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+            -n monitoring --create-namespace \
+            --set grafana.enabled=false --set alertmanager.enabled=false \
+            --set nodeExporter.enabled=false \
+            --wait --timeout 10m
+      - name: Install the ShipSafe chart
+        run: helm install shipsafe helm/shipsafe --wait --timeout 5m
+
+      - name: Expose the gateway and send traffic
+        run: |
+          kubectl wait gateway/shipsafe-gw --for=condition=Programmed --timeout=3m
+          svc=$(kubectl get svc -n envoy-gateway-system \
+            -l gateway.envoyproxy.io/owning-gateway-name=shipsafe-gw -o jsonpath='{.items[0].metadata.name}')
+          # Restart the port-forward if it drops; both keep running for the rest of the job.
+          nohup bash -c "while true; do kubectl port-forward -n envoy-gateway-system svc/$svc 8080:80; sleep 1; done" \
+            > port-forward.log 2>&1 &
+          sleep 5
+          nohup python3 scripts/loadgen.py --rps 20 > loadgen.log 2>&1 &
+      - name: Smoke test through the gateway
+        run: |
+          code=$(curl -sf -X POST localhost:8080/shorten \
+                   -H 'Content-Type: application/json' \
+                   -d '{"url":"https://example.com"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["code"])')
+          test "$(curl -s -o /dev/null -w '%{http_code}' "localhost:8080/$code")" = "307"
+          kubectl rollout status deployment/shipsafe-operator --timeout=120s
+          echo "Smoke test passed"
+
+      - name: "SafeRelease: a good build must be Promoted"
+        env:
+          PAUSE_SECONDS: "30"
+          TIMEOUT: "600"
+        run: bash scripts/release.sh "ci-${GITHUB_SHA::7}" shortener:dev
+      - name: "SafeRelease: a broken build must be RolledBack"
+        env:
+          PAUSE_SECONDS: "30"
+          TIMEOUT: "600"
+          BAD_MODE: errors
+        run: |
+          status=0
+          NAME=ci-broken bash scripts/release.sh "ci-broken-${GITHUB_SHA::7}" shortener:dev || status=$?
+          test "$status" -eq 1 || { echo "expected a rollback (exit 1), got exit $status"; exit 1; }
+          test "$(kubectl get saferelease ci-broken -o jsonpath='{.status.phase}')" = RolledBack
+          kubectl get deployment shortener-canary 2>/dev/null && { echo "canary was not removed"; exit 1; }
+          echo "Broken build was rolled back: $(kubectl get saferelease ci-broken -o jsonpath='{.status.message}')"
+
+      - name: Debug info on failure
+        if: failure()
+        run: |
+          kubectl get pods -A
+          kubectl get safereleases -o wide || true
+          kubectl describe safereleases || true
+          kubectl logs deployment/shipsafe-operator --tail=200 || true
+          kubectl logs deployment/shortener --tail=50 || true
+          tail -n 40 loadgen.log port-forward.log || true
+
+  publish:
+    name: Push images (GHCR, and ECR when configured)
+    needs: e2e
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write          # lets GitHub sign in to AWS without stored keys (OIDC)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sign in to AWS
+        if: vars.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Log in to Amazon ECR
+        id: ecr
+        if: vars.AWS_ROLE_ARN != ''
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Work out image tags
+        id: tags
+        env:
+          ECR: ${{ steps.ecr.outputs.registry }}
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          for image in shortener shipsafe-operator; do
+            key=${image//-/_}
+            {
+              echo "${key}<<EOF"
+              echo "${REGISTRY}/${owner}/${image}:${GITHUB_SHA}"
+              echo "${REGISTRY}/${owner}/${image}:latest"
+              if [ -n "$ECR" ]; then echo "${ECR}/${image}:${GITHUB_SHA}"; fi
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          done
+      - uses: docker/build-push-action@v6
+        with:
+          context: app
+          push: true
+          tags: ${{ steps.tags.outputs.shortener }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: operator
+          push: true
+          tags: ${{ steps.tags.outputs.shipsafe_operator }}
+
+  release:
+    name: Safe release to EKS
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.EKS_CLUSTER != ''
+    runs-on: ubuntu-latest
+    environment: production    # add required reviewers to this environment for a manual gate
+    concurrency:
+      group: shipsafe-release  # one release at a time; the operator refuses overlapping ones
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Connect kubectl to EKS
+        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER }}" --region "${{ vars.AWS_REGION }}"
+      - name: Create the SafeRelease and wait for the verdict
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/shortener:${{ github.sha }}
+          TIMEOUT: "1200"
+          # Each step needs real traffic to be judged. Set this variable to 0 if nothing is
+          # sending traffic to the EKS app (the release is then judged on errors/latency only).
+          MIN_REQUESTS: ${{ vars.SHIPSAFE_MIN_REQUESTS || '20' }}
+        run: bash scripts/release.sh "${GITHUB_SHA::7}" "$IMAGE"
+      - name: Why it was rolled back
+        if: failure()
+        run: |
+          kubectl describe saferelease "release-${GITHUB_SHA::7}" || true
+          kubectl logs deployment/shipsafe-operator --tail=100 || true
