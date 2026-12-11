@@ -62,7 +62,7 @@ version misbehaves. It is a small, from-scratch version of tools like Argo Rollo
 
 Check everything works:
 ```bash
-docker version && kind version && kubectl version --client && helm version
+docker version, kind version, kubectl version --client and helm version
 ```
 
 ---
