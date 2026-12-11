@@ -78,9 +78,15 @@ jobs:
 
       - name: Expose the gateway and send traffic
         run: |
-          kubectl wait gateway/shipsafe-gw --for=condition=Programmed --timeout=3m
-          svc=$(kubectl get svc -n envoy-gateway-system \
-            -l gateway.envoyproxy.io/owning-gateway-name=shipsafe-gw -o jsonpath='{.items[0].metadata.name}')
+          # kind has no cloud load balancer, so the Gateway never gets an address and never
+          # reports Programmed. Wait for Envoy Gateway's proxy Deployment to be ready instead.
+          sel=gateway.envoyproxy.io/owning-gateway-name=shipsafe-gw
+          for _ in $(seq 60); do
+            [ -n "$(kubectl get deploy -n envoy-gateway-system -l "$sel" -o name)" ] && break
+            sleep 3
+          done
+          kubectl wait deploy -n envoy-gateway-system -l "$sel" --for=condition=Available --timeout=3m
+          svc=$(kubectl get svc -n envoy-gateway-system -l "$sel" -o jsonpath='{.items[0].metadata.name}')
           # Restart the port-forward if it drops; both keep running for the rest of the job.
           nohup bash -c "while true; do kubectl port-forward -n envoy-gateway-system svc/$svc 8080:80; sleep 1; done" \
             > port-forward.log 2>&1 &
@@ -117,6 +123,7 @@ jobs:
         if: failure()
         run: |
           kubectl get pods -A
+          kubectl get gateway,httproute -A -o wide || true
           kubectl get safereleases -o wide || true
           kubectl describe safereleases || true
           kubectl logs deployment/shipsafe-operator --tail=200 || true
